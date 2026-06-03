@@ -2,6 +2,7 @@ import { ALL_INSTRUMENTS } from "../../data/instruments.js";
 import { OP_DESCRIPTIONS } from "../../data/operations.js";
 import { fmt, fmtPct, clr } from "../../utils/formatters.js";
 import { calcCommission, calcTax, getTaxRate } from "../../utils/tax.js";
+import { calcSlippage, getTypicalDailyVolume } from "../../utils/math.js";
 import PriceChart from "../charts/PriceChart.jsx";
 import OpDescModal from "../modals/OpDescModal.jsx";
 
@@ -17,14 +18,54 @@ export default function TradingTab({
   showOpDesc, onSetShowOpDesc,
   onSubmitOrder,
 }) {
+  // Liquidity tier info for UI display and book sizing
+  function getLiquidityLabel(instr) {
+    if (!instr) return null;
+    const cat = instr.category || "";
+    if (cat === "Fondi") return { label: "NAV giornaliero", color: "#29b6f6" };
+    if (cat === "ETF/ETC") return { label: "ETF liquido", color: "#29b6f6" };
+    if (cat === "Obbligazioni") return { label: "Mercato OTC", color: "#ff9800" };
+    if (cat === "Derivati") return { label: instr.type === "Future" ? "Futures — alta liquidità" : "Opzioni — liquidità media", color: "#7c4dff" };
+    const tier = instr.liquidityTier || 2;
+    return tier === 1
+      ? { label: "FTSE MIB — alta liquidità", color: "#00e676" }
+      : tier === 3
+        ? { label: "STAR — liquidità ridotta", color: "#ff1744" }
+        : { label: "Mid Cap — liquidità media", color: "#ffc107" };
+  }
+
+  function getBookQty(instr) {
+    if (!instr) return [100, 1000];
+    const cat = instr.category || "";
+    if (cat === "Obbligazioni") return [5, 50];
+    if (cat === "Derivati")     return [10, 200];
+    if (cat === "ETF/ETC")      return [200, 3000];
+    const tier = instr.liquidityTier || 2;
+    return tier === 1 ? [1000, 10000] : tier === 3 ? [50, 500] : [200, 2000];
+  }
+
+  const liquidityInfo  = getLiquidityLabel(selectedInstr);
+  const [bookMin, bookMax] = getBookQty(selectedInstr);
+  const dailyVolEur = selectedInstr ? getTypicalDailyVolume(selectedInstr) : null;
+
   const opKey = orderType === "stop" ? "stop-sell" : `${orderType}-${orderSide}`;
   const currentOpDesc = OP_DESCRIPTIONS[opKey];
-  const cp = selectedInstr ? prices[selectedInstr.id]?.current : null;
+  const snap = selectedInstr ? prices[selectedInstr.id] : null;
+  const cp  = snap?.current ?? null;
+  const ask = snap?.ask ?? cp;
+  const bid = snap?.bid ?? cp;
+  const baseExecPrice = orderSide === "buy" ? ask : bid;
   const qty = parseInt(orderQty || 0);
-  const commission = cp && qty ? calcCommission(cp * qty) : 0;
+  const slip = (orderType === "market" && selectedInstr && qty > 0 && baseExecPrice)
+    ? calcSlippage(selectedInstr, qty, baseExecPrice) : 0;
+  const execPrice = orderType === "market"
+    ? (orderSide === "buy" ? baseExecPrice * (1 + slip) : baseExecPrice * (1 - slip))
+    : baseExecPrice;
+  const slippageEur = Math.abs(execPrice - baseExecPrice) * qty;
+  const commission = execPrice && qty ? calcCommission(execPrice * qty, selectedInstr, qty) : 0;
   const pos = selectedInstr ? portfolio[selectedInstr.id] : null;
-  const sellGain = (orderSide === "sell" && pos && cp && qty)
-    ? Math.max(0, (cp - pos.avgPrice) * qty) : 0;
+  const sellGain = (orderSide === "sell" && pos && bid && qty)
+    ? Math.max(0, (bid - pos.avgPrice) * qty) : 0;
   const tax = calcTax(sellGain, selectedInstr?.id);
   const taxRatePct = selectedInstr ? Math.round(getTaxRate(selectedInstr.id) * 100) : 26;
 
@@ -65,7 +106,7 @@ export default function TradingTab({
             <div style={{ padding: "0 0 8px 0" }}>
               <PriceChart data={priceHistory[selectedInstr.id] || []} id={selectedInstr.id} w={500} h={160} />
             </div>
-            <div style={{ display: "flex", gap: 20, padding: "0 16px 12px", flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: 20, padding: "0 16px 8px", flexWrap: "wrap" }}>
               {[
                 ["Apertura", `€${fmt(prices[selectedInstr.id]?.open)}`],
                 ["Massimo", `€${fmt(prices[selectedInstr.id]?.high)}`],
@@ -80,39 +121,58 @@ export default function TradingTab({
                 </div>
               ))}
             </div>
+            {liquidityInfo && (
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "4px 16px 10px", gap: 12 }}>
+                <span style={{ fontSize: 10, fontFamily: "Space Mono", color: liquidityInfo.color, border: `1px solid ${liquidityInfo.color}44`, borderRadius: 3, padding: "2px 8px" }}>
+                  {liquidityInfo.label}
+                </span>
+                {isFinite(dailyVolEur) && (
+                  <span style={{ fontSize: 10, color: "var(--text3)", fontFamily: "Space Mono" }}>
+                    Vol. giorn. stimato: €{dailyVolEur >= 1_000_000 ? (dailyVolEur / 1_000_000).toFixed(0) + "M" : (dailyVolEur / 1_000).toFixed(0) + "k"}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        {selectedInstr && (
+        {selectedInstr && cp && (
           <div className="card">
-            <div className="card-header"><span className="card-title">📒 Book Ordini (Simulato)</span></div>
+            <div className="card-header">
+              <span className="card-title">📒 Book Ordini</span>
+              <span style={{ fontFamily: "Space Mono", fontSize: 10, color: "var(--g6)" }}>
+                spread {fmt((ask - bid) / cp * 100, 3)}%
+              </span>
+            </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1 }}>
               <div>
                 <div style={{ padding: "4px 8px", background: "rgba(0,230,118,0.05)", borderBottom: "1px solid var(--border)" }}>
-                  <span style={{ fontFamily: "Space Mono", fontSize: 10, color: "#00e676" }}>BID — Acquisto</span>
+                  <span style={{ fontFamily: "Space Mono", fontSize: 10, color: "#00e676" }}>BID — Compratori</span>
                 </div>
                 {Array.from({ length: 5 }, (_, i) => {
-                  const bidP = (cp || 0) * (1 - 0.0002 * (i + 1));
-                  const qty2 = Math.floor(Math.random() * 900 + 100);
+                  const step = (cp - bid) / 5;
+                  const bidP = bid - step * i;
+                  const qty2 = Math.floor(Math.random() * (bookMax - bookMin) + bookMin);
                   return (
-                    <div key={i} className="ob-row" style={{ background: `rgba(0,230,118,${0.04 - i * 0.007})` }}>
-                      <span style={{ color: "#00e676" }}>€{fmt(bidP)}</span>
-                      <span style={{ color: "var(--g6)" }}>{qty2}</span>
+                    <div key={i} className="ob-row" style={{ background: `rgba(0,230,118,${0.06 - i * 0.01})` }}>
+                      <span style={{ color: "#00e676", fontWeight: i === 0 ? 700 : 400 }}>€{fmt(bidP)}</span>
+                      <span style={{ color: "var(--g6)" }}>{qty2.toLocaleString("it-IT")}</span>
                     </div>
                   );
                 })}
               </div>
               <div>
                 <div style={{ padding: "4px 8px", background: "rgba(255,23,68,0.05)", borderBottom: "1px solid var(--border)" }}>
-                  <span style={{ fontFamily: "Space Mono", fontSize: 10, color: "#ff1744" }}>ASK — Vendita</span>
+                  <span style={{ fontFamily: "Space Mono", fontSize: 10, color: "#ff1744" }}>ASK — Venditori</span>
                 </div>
                 {Array.from({ length: 5 }, (_, i) => {
-                  const askP = (cp || 0) * (1 + 0.0002 * (i + 1));
-                  const qty2 = Math.floor(Math.random() * 900 + 100);
+                  const step = (ask - cp) / 5;
+                  const askP = ask + step * i;
+                  const qty2 = Math.floor(Math.random() * (bookMax - bookMin) + bookMin);
                   return (
-                    <div key={i} className="ob-row" style={{ background: `rgba(255,23,68,${0.04 - i * 0.007})` }}>
-                      <span style={{ color: "#ff1744" }}>€{fmt(askP)}</span>
-                      <span style={{ color: "var(--g6)" }}>{qty2}</span>
+                    <div key={i} className="ob-row" style={{ background: `rgba(255,23,68,${0.06 - i * 0.01})` }}>
+                      <span style={{ color: "#ff1744", fontWeight: i === 0 ? 700 : 400 }}>€{fmt(askP)}</span>
+                      <span style={{ color: "var(--g6)" }}>{qty2.toLocaleString("it-IT")}</span>
                     </div>
                   );
                 })}
@@ -202,12 +262,20 @@ export default function TradingTab({
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
                   <span style={{ fontSize: 11, color: "var(--text3)", fontFamily: "Space Mono" }}>Controvalore:</span>
-                  <span style={{ fontSize: 11, fontFamily: "Space Mono", color: "var(--gc)" }}>€{fmt(cp * qty)}</span>
+                  <span style={{ fontSize: 11, fontFamily: "Space Mono", color: "var(--gc)" }}>€{fmt(execPrice * qty)}</span>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
                   <span style={{ fontSize: 11, color: "var(--text3)", fontFamily: "Space Mono" }}>Commissione est.:</span>
                   <span style={{ fontSize: 11, fontFamily: "Space Mono", color: "#ffc107" }}>€{fmt(commission)}</span>
                 </div>
+                {orderType === "market" && slip > 0.0001 && (
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
+                    <span style={{ fontSize: 11, color: "var(--text3)", fontFamily: "Space Mono" }}>
+                      Slippage ({(slip * 100).toFixed(3)}%):
+                    </span>
+                    <span style={{ fontSize: 11, fontFamily: "Space Mono", color: "#ff9800" }}>-€{fmt(slippageEur)}</span>
+                  </div>
+                )}
                 {orderSide === "sell" && tax > 0 && (
                   <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
                     <span style={{ fontSize: 11, color: "var(--text3)", fontFamily: "Space Mono" }}>
@@ -220,8 +288,8 @@ export default function TradingTab({
                   <span style={{ fontSize: 11, color: "var(--gc)", fontFamily: "Space Mono", fontWeight: 700 }}>Totale:</span>
                   <span style={{ fontSize: 12, fontFamily: "Space Mono", fontWeight: 700, color: orderSide === "buy" ? "#ff1744" : "#00e676" }}>
                     {orderSide === "buy"
-                      ? `-€${fmt(cp * qty + commission)}`
-                      : `+€${fmt(cp * qty - commission - tax)}`}
+                      ? `-€${fmt(execPrice * qty + commission)}`
+                      : `+€${fmt(execPrice * qty - commission - tax)}`}
                   </span>
                 </div>
               </div>
@@ -236,7 +304,11 @@ export default function TradingTab({
             </button>
 
             {marketStatus !== "APERTO" && orderType === "market" && (
-              <div style={{ textAlign: "center", fontSize: 11, color: "#ff1744", fontFamily: "Space Mono" }}>⚠ Mercato {marketStatus}</div>
+              <div style={{ textAlign: "center", fontSize: 11, color: "#ff1744", fontFamily: "Space Mono" }}>
+                {marketStatus === "PRE-APERTURA" && "⚠ Asta di apertura — solo ordini limite"}
+                {marketStatus === "PRE-CHIUSURA" && "⚠ Asta di chiusura — solo ordini limite"}
+                {marketStatus === "CHIUSO" && "⚠ Mercato chiuso"}
+              </div>
             )}
 
             {orderMsg && (

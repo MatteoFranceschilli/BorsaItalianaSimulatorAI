@@ -223,6 +223,50 @@ export const NPCS = [
     tradeIntervalHours: 14,
   },
 
+  // ── MARKET MAKER ─────────────────────────────────────────────────────────────
+  {
+    id: "banca_sim",
+    name: "BancaSim Market Making",
+    title: "Market Maker Istituzionale",
+    avatar: "🏦",
+    description: "Desk istituzionale. Quota continuamente bid e ask su FTSE MIB, guadagnando dallo spread e mantenendo inventario piatto.",
+    startCash: 12000,
+    archetype: "market_maker",
+    tradeIntervalHours: 1,
+  },
+  {
+    id: "prime_desk",
+    name: "PrimeDesk Capital",
+    title: "Market Maker Mid-Cap",
+    avatar: "📊",
+    description: "Fornisce liquidità su titoli Mid Cap. Gira il libro velocemente, mantiene posizioni piccole e bilanciate.",
+    startCash: 8000,
+    archetype: "market_maker",
+    tradeIntervalHours: 1.5,
+  },
+
+  // ── HFT ──────────────────────────────────────────────────────────────────────
+  {
+    id: "algo_hawk",
+    name: "AlgoHawk HFT",
+    title: "High Frequency Trader",
+    avatar: "⚡",
+    description: "Algo puro ad alta frequenza. Sfrutta micro-momentum su finestre di 3 barre, stop-loss al 0.4% e take-profit allo 0.8%.",
+    startCash: 10000,
+    archetype: "hft",
+    tradeIntervalHours: 0.5,
+  },
+  {
+    id: "quant_speed",
+    name: "QuantSpeed Systems",
+    title: "HFT Latency",
+    avatar: "🤖",
+    description: "Latency arbitrage algoritmico. Reagisce ai segnali tecnici istantaneamente, ciclo di vita di ogni posizione inferiore a un'ora.",
+    startCash: 7000,
+    archetype: "hft",
+    tradeIntervalHours: 0.75,
+  },
+
   // ── DIVIDEND ─────────────────────────────────────────────────────────────────
   {
     id: "elena",
@@ -257,12 +301,14 @@ export const NPCS = [
 ];
 
 export const NPC_ARCHETYPES = {
-  cassettista: { label: "Cassettista",    color: "#29b6f6" },
-  momentum:    { label: "Trend Follower", color: "#7c4dff" },
-  contrarian:  { label: "Contrarian",     color: "#ff9800" },
-  panic:       { label: "Panicante",      color: "#ff1744" },
-  quant:       { label: "Algoritmo",      color: "#00e676" },
-  novice:      { label: "Principiante",   color: "#ffc107" },
-  speculator:  { label: "Speculatore",    color: "#e8c96c" },
-  dividend:    { label: "Dividendista",   color: "#ef9a9a" },
+  cassettista:  { label: "Cassettista",    color: "#29b6f6" },
+  momentum:     { label: "Trend Follower", color: "#7c4dff" },
+  contrarian:   { label: "Contrarian",     color: "#ff9800" },
+  panic:        { label: "Panicante",      color: "#ff1744" },
+  quant:        { label: "Algoritmo",      color: "#00e676" },
+  novice:       { label: "Principiante",   color: "#ffc107" },
+  speculator:   { label: "Speculatore",    color: "#e8c96c" },
+  dividend:     { label: "Dividendista",   color: "#ef9a9a" },
+  market_maker: { label: "Market Maker",   color: "#40c4ff" },
+  hft:          { label: "HFT",            color: "#ea80fc" },
 };

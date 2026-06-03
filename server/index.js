@@ -1,16 +1,15 @@
 import "dotenv/config";
 import express from "express";
-import mongoose from "mongoose";
 import cors from "cors";
+import fs from "fs";
+import path from "path";
+import rlRoutes from "./rl/routes.js";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const MONGO_URI = process.env.MONGODB_URI;
+const SAVES_PATH = process.env.SAVES_PATH || path.join(process.cwd(), "Salvataggi");
 
-if (!MONGO_URI) {
-  console.error("ERROR: MONGODB_URI non impostato in .env");
-  process.exit(1);
-}
+fs.mkdirSync(SAVES_PATH, { recursive: true });
 
 app.use(cors({
   origin: [
@@ -19,50 +18,52 @@ app.use(cors({
     "https://matteofranceschilli.github.io",
   ],
 }));
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "10mb" }));
+app.use("/api/rl", rlRoutes);
 
-const saveSchema = new mongoose.Schema({
-  saveId:         { type: String, required: true },
-  clientKey:      { type: String, required: true },
-  savedAt:        { type: Date, default: Date.now },
-  playerName:     String,
-  cash:           Number,
-  portfolioValue: Number,
-  simTime:        String,
-  speed:          Number,
-  portfolio:      mongoose.Schema.Types.Mixed,
-  orders:         [mongoose.Schema.Types.Mixed],
-  priceAlerts:    [mongoose.Schema.Types.Mixed],
-  trades:         [mongoose.Schema.Types.Mixed],
-}, { versionKey: false });
+function clientFile(clientKey) {
+  return path.join(SAVES_PATH, `${clientKey}.json`);
+}
 
-saveSchema.index({ saveId: 1, clientKey: 1 }, { unique: true });
-saveSchema.index({ clientKey: 1, savedAt: -1 });
-const Save = mongoose.model("Save", saveSchema);
+function readSaves(clientKey) {
+  const file = clientFile(clientKey);
+  if (!fs.existsSync(file)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return {};
+  }
+}
 
-// Elenco salvataggi per client
-app.get("/api/saves", async (req, res) => {
+function writeSaves(clientKey, saves) {
+  fs.writeFileSync(clientFile(clientKey), JSON.stringify(saves, null, 2), "utf8");
+}
+
+// Elenco salvataggi per client (max 10, ordinati per data decrescente)
+app.get("/api/saves", (req, res) => {
   const { clientKey } = req.query;
   if (!clientKey) return res.status(400).json({ error: "clientKey required" });
   try {
-    const saves = await Save.find({ clientKey })
-      .sort({ savedAt: -1 })
-      .limit(10)
-      .lean();
-    res.json(saves.map(({ _id, saveId, ...s }) => ({ ...s, id: saveId })));
+    const saves = readSaves(clientKey);
+    const list = Object.values(saves)
+      .sort((a, b) => new Date(b.savedAt) - new Date(a.savedAt))
+      .slice(0, 10)
+      .map(({ saveId, ...s }) => ({ ...s, id: saveId }));
+    res.json(list);
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
 });
 
 // Carica salvataggio singolo
-app.get("/api/saves/:id", async (req, res) => {
+app.get("/api/saves/:id", (req, res) => {
   const { clientKey } = req.query;
   if (!clientKey) return res.status(400).json({ error: "clientKey required" });
   try {
-    const save = await Save.findOne({ saveId: req.params.id, clientKey }).lean();
+    const saves = readSaves(clientKey);
+    const save = saves[req.params.id];
     if (!save) return res.status(404).json({ error: "not found" });
-    const { _id, saveId, ...s } = save;
+    const { saveId, ...s } = save;
     res.json({ ...s, id: saveId });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -70,15 +71,13 @@ app.get("/api/saves/:id", async (req, res) => {
 });
 
 // Crea / aggiorna salvataggio (upsert)
-app.post("/api/saves", async (req, res) => {
+app.post("/api/saves", (req, res) => {
   const { saveId, clientKey, ...data } = req.body;
   if (!saveId || !clientKey) return res.status(400).json({ error: "saveId e clientKey obbligatori" });
   try {
-    await Save.findOneAndUpdate(
-      { saveId, clientKey },
-      { saveId, clientKey, ...data },
-      { upsert: true }
-    );
+    const saves = readSaves(clientKey);
+    saves[saveId] = { saveId, clientKey, ...data };
+    writeSaves(clientKey, saves);
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -86,11 +85,13 @@ app.post("/api/saves", async (req, res) => {
 });
 
 // Elimina salvataggio
-app.delete("/api/saves/:id", async (req, res) => {
+app.delete("/api/saves/:id", (req, res) => {
   const { clientKey } = req.query;
   if (!clientKey) return res.status(400).json({ error: "clientKey required" });
   try {
-    await Save.deleteOne({ saveId: req.params.id, clientKey });
+    const saves = readSaves(clientKey);
+    delete saves[req.params.id];
+    writeSaves(clientKey, saves);
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -99,12 +100,7 @@ app.delete("/api/saves/:id", async (req, res) => {
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 
-mongoose.connect(MONGO_URI)
-  .then(() => {
-    console.log("✅ Connesso a MongoDB");
-    app.listen(PORT, () => console.log(`🚀 Server avviato su porta ${PORT}`));
-  })
-  .catch(err => {
-    console.error("❌ Errore connessione MongoDB:", err.message);
-    process.exit(1);
-  });
+app.listen(PORT, () => {
+  console.log(`Server avviato su porta ${PORT}`);
+  console.log(`Salvataggi in: ${SAVES_PATH}`);
+});

@@ -6,6 +6,7 @@ import { ETFS } from "./data/etfs.js";
 import { INDICES } from "./data/indices.js";
 
 import { fmt, fmtEur, fmtPct, clr, clrCls } from "./utils/formatters.js";
+import { calcSlippage } from "./utils/math.js";
 
 import { useTheme } from "./hooks/useTheme.js";
 import { useNotifications } from "./hooks/useNotifications.js";
@@ -72,7 +73,7 @@ export default function App() {
   const { priceHistory, setPriceHistory, resetHistory } = usePriceHistory();
   const { savedGames, loadingGames, saveIdRef, updateSaveId, saveGame, loadSavedGames, loadGameData, deleteGame } = useSaveSystem();
   const { activeEvents, pastEvents, checkRandomEvent, tickEvents, getEventModForSector, resetEvents } = useMarketEvents();
-  const { npcStates, npcTrades, tickNPCs, npcPressureRef, resetNPCs } = useNPCTraders();
+  const { npcStates, npcTrades, tickNPCs, npcPressureRef, npcFlowRef, resetNPCs } = useNPCTraders();
 
   // Screen routing
   const [screen, setScreen] = useState("start");
@@ -130,6 +131,7 @@ export default function App() {
     tickEvents,
     getEventModForSector,
     npcPressureRef,
+    npcFlowRef,
   });
 
   pricesForSave.current = prices;
@@ -229,8 +231,15 @@ export default function App() {
     if (isNaN(qty) || qty <= 0) { setOrderMsg("Quantità non valida"); return; }
 
     if (orderType === "market") {
-      executeTrade(selectedInstr.id, orderSide, qty, p, "market");
-      setOrderMsg(`Ordine market ${orderSide === "buy" ? "BUY" : "SELL"} eseguito @ €${fmt(p)}`);
+      const snap = prices[selectedInstr.id];
+      const basePrice = orderSide === "buy" ? (snap.ask ?? snap.current) : (snap.bid ?? snap.current);
+      const slip = calcSlippage(selectedInstr, qty, basePrice);
+      const execPrice = orderSide === "buy" ? basePrice * (1 + slip) : basePrice * (1 - slip);
+      executeTrade(selectedInstr.id, orderSide, qty, execPrice, "market");
+      const slipMsg = slip > 0.0001
+        ? ` (slippage: ${(slip * 100).toFixed(3)}%, -€${fmt(Math.abs(execPrice - basePrice) * qty)})`
+        : "";
+      setOrderMsg(`Ordine market ${orderSide === "buy" ? "BUY" : "SELL"} eseguito @ €${fmt(execPrice)}${slipMsg}`);
     } else if (orderType === "limit") {
       const lp = parseFloat(limitPrice);
       if (isNaN(lp)) { setOrderMsg("Prezzo limite non valido"); return; }
@@ -303,7 +312,7 @@ export default function App() {
             {simTime.toLocaleDateString("it-IT", { weekday: "short", day: "2-digit", month: "short" })}{" "}
             {simTime.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit" })}
           </span>
-          <span className={`market-badge ${marketStatus === "APERTO" ? "market-open" : marketStatus === "PRE-APERTURA" ? "market-pre" : "market-closed"}`}>
+          <span className={`market-badge ${marketStatus === "APERTO" ? "market-open" : (marketStatus === "PRE-APERTURA" || marketStatus === "PRE-CHIUSURA") ? "market-pre" : "market-closed"}`}>
             {marketStatus}
           </span>
           <div className="speed-ctrl">

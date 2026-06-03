@@ -1,17 +1,27 @@
 import { useState, useEffect, useRef } from "react";
 import { ALL_INSTRUMENTS } from "../data/instruments.js";
 import { INDICES } from "../data/indices.js";
-import { generatePriceChange, gaussRand } from "../utils/math.js";
-import { checkMarketHours } from "../utils/marketHours.js";
+import { generatePriceChange, getHalfSpread, gaussRand, getTypicalDailyVolume } from "../utils/math.js";
+import { checkMarketHours, isMarketActive } from "../utils/marketHours.js";
 import { fmt } from "../utils/formatters.js";
+
+// Convert NPC EUR flow into a price-impact fraction using instrument daily volume
+function npcFlowImpact(instr, flow) {
+  if (!flow) return 0;
+  const dailyVol = getTypicalDailyVolume(instr);
+  if (!isFinite(dailyVol)) return 0;
+  return Math.max(-0.004, Math.min(0.004, flow / dailyVol));
+}
 
 function buildInitialPrices() {
   const p = {};
   ALL_INSTRUMENTS.forEach(i => {
-    p[i.id] = { current: i.price, prev: i.price, open: i.price, high: i.price, low: i.price, pctChange: 0 };
+    const hs = getHalfSpread(i);
+    const base = i.price;
+    p[i.id] = { current: base, bid: base * (1 - hs), ask: base * (1 + hs), prev: base, open: base, high: base, low: base, pctChange: 0 };
   });
   INDICES.forEach(i => {
-    p[i.id] = { current: i.value, prev: i.value, open: i.value, high: i.value, low: i.value, pctChange: 0 };
+    p[i.id] = { current: i.value, bid: i.value, ask: i.value, prev: i.value, open: i.value, high: i.value, low: i.value, pctChange: 0 };
   });
   return p;
 }
@@ -27,6 +37,7 @@ export function useSimulationEngine({
   tickEvents,
   getEventModForSector,
   npcPressureRef,
+  npcFlowRef,
 }) {
   const [prices, setPrices] = useState(buildInitialPrices);
   const [simTime, setSimTime] = useState(new Date("2025-01-02T09:00:00"));
@@ -107,7 +118,7 @@ export function useSimulationEngine({
         addAlert(`📰 ${ev.icon} BREAKING: ${ev.title}`, "warning");
       });
 
-      if (marketStatusRef.current === "APERTO") {
+      if (isMarketActive(marketStatusRef.current)) {
         // Update prices
         setPrices(prev => {
           const next = { ...prev };
@@ -116,13 +127,53 @@ export function useSimulationEngine({
 
           const sentiment = marketSentimentRef.current;
 
+          const isPreClose = marketStatusRef.current === "PRE-CHIUSURA";
+
+          // ── B7: correlazione intra-settoriale ────────────────────────────────
+          // Passata 1: calcola variazione GBM raw per ogni strumento e la media per settore
+          const rawChg  = {};
+          const effMods = {};
+          const sectorSum   = {};
+          const sectorCount = {};
+
           ALL_INSTRUMENTS.forEach(instr => {
             const eventMod = getEventModForSector ? getEventModForSector(instr.sector) : null;
-            const chg = generatePriceChange(instr, sentiment, simSeconds, eventMod);
+            const effMod = isPreClose
+              ? { ...(eventMod || {}), volMult: Math.min((eventMod?.volMult ?? 1) * 0.5, 1) }
+              : eventMod;
+            const chg = generatePriceChange(instr, sentiment, simSeconds, effMod);
+            rawChg[instr.id]  = chg;
+            effMods[instr.id] = effMod;
+            // Accumula media di settore solo per azioni (etf/bond hanno logica propria)
+            if (instr.sector && instr.category === "Azioni") {
+              sectorSum[instr.sector]   = (sectorSum[instr.sector]   || 0) + chg;
+              sectorCount[instr.sector] = (sectorCount[instr.sector] || 0) + 1;
+            }
+          });
+
+          // Media per settore
+          const sectorAvg = {};
+          Object.keys(sectorSum).forEach(s => { sectorAvg[s] = sectorSum[s] / sectorCount[s]; });
+
+          // Peso del fattore settoriale: 35% della variazione media di settore viene aggiunto
+          // a ciascun titolo → correlazione intra-settoriale implicita ~12-15%
+          const SECTOR_CORR = 0.35;
+
+          // Passata 2: applica fattore settoriale + NPC flow e aggiorna i prezzi
+          ALL_INSTRUMENTS.forEach(instr => {
+            const effMod = effMods[instr.id];
+            const sectorPull = (instr.sector && sectorAvg[instr.sector] !== undefined)
+              ? SECTOR_CORR * sectorAvg[instr.sector] : 0;
+            const totalChg = rawChg[instr.id] + sectorPull;
             const oldP = next[instr.id].current;
-            const newP = Math.max(oldP * 0.5, oldP * (1 + chg));
+            const flow = npcFlowRef?.current?.[instr.id] || 0;
+            const newP = Math.max(oldP * 0.5, oldP * (1 + totalChg) * (1 + npcFlowImpact(instr, flow)));
+            const hs = getHalfSpread(instr, effMod?.volMult ?? 1);
             next[instr.id] = {
-              current: newP, prev: oldP,
+              current: newP,
+              bid: newP * (1 - hs),
+              ask: newP * (1 + hs),
+              prev: oldP,
               open: next[instr.id].open,
               high: Math.max(next[instr.id].high, newP),
               low: Math.min(next[instr.id].low, newP),
@@ -167,15 +218,18 @@ export function useSimulationEngine({
           setOrders(prevOrders => {
             const remaining = [];
             prevOrders.forEach(ord => {
-              const cp = pricesRef.current[ord.instrId]?.current;
-              if (!cp) { remaining.push(ord); return; }
+              const snap = pricesRef.current[ord.instrId];
+              if (!snap) { remaining.push(ord); return; }
+              const ask = snap.ask ?? snap.current;
+              const bid = snap.bid ?? snap.current;
               let triggered = false;
-              if (ord.type === "limit" && ord.side === "buy"  && cp <= ord.limitPrice) triggered = true;
-              if (ord.type === "limit" && ord.side === "sell" && cp >= ord.limitPrice) triggered = true;
-              if (ord.type === "stop"  && ord.side === "sell" && cp <= ord.stopPrice)  triggered = true;
+              let execPrice = 0;
+              if (ord.type === "limit" && ord.side === "buy"  && ask <= ord.limitPrice) { triggered = true; execPrice = ask; }
+              if (ord.type === "limit" && ord.side === "sell" && bid >= ord.limitPrice) { triggered = true; execPrice = bid; }
+              if (ord.type === "stop"  && ord.side === "sell" && bid <= ord.stopPrice)  { triggered = true; execPrice = bid; }
               if (triggered) {
-                executeTrade(ord.instrId, ord.side, ord.qty, cp, "limit/stop");
-                addAlert(`Ordine eseguito: ${ord.side === "buy" ? "BUY" : "SELL"} ${ord.qty}x ${ord.instrId} @ €${fmt(cp)}`, "success");
+                executeTrade(ord.instrId, ord.side, ord.qty, execPrice, "limit/stop");
+                addAlert(`Ordine eseguito: ${ord.side === "buy" ? "BUY" : "SELL"} ${ord.qty}x ${ord.instrId} @ €${fmt(execPrice)}`, "success");
               } else {
                 remaining.push(ord);
               }

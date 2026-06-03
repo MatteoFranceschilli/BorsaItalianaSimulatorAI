@@ -18,14 +18,16 @@ function getQty(total, baseRatio, price, confidence = 1.0) {
 
 // Probability of ignoring a valid signal even after deciding (per-archetype hesitation)
 const HESITATION = {
-  cassettista: 0.22,
-  momentum:    0.10,
-  contrarian:  0.18,
-  panic:       0.03,
-  quant:       0.06,
-  novice:      0.32,
-  speculator:  0.08,
-  dividend:    0.24,
+  cassettista:  0.22,
+  momentum:     0.10,
+  contrarian:   0.18,
+  panic:        0.03,
+  quant:        0.06,
+  novice:       0.32,
+  speculator:   0.08,
+  dividend:     0.24,
+  market_maker: 0.04, // quasi deterministico
+  hft:          0.02, // algo, praticamente nessuna esitazione
 };
 
 // Confidence mean-reversion rate: ~50% back to 1.0 per sim-day
@@ -319,6 +321,81 @@ function decideDividend(state, prices) {
   return null;
 }
 
+// Market maker: fornisce liquidità su FTSE MIB, mantiene inventario piatto
+// Compra quando il prezzo scende sotto l'apertura, vende quando risale o raggiunge target
+function decideMarketMaker(state, prices) {
+  const openPositions = Object.keys(state.portfolio).length;
+
+  // 1. Liquidazione posizioni: take-profit 0.6%, stop-loss 0.4%
+  for (const [id, pos] of Object.entries(state.portfolio)) {
+    const cp = prices[id]?.current;
+    if (!cp) continue;
+    const gain = cp / pos.avgPrice - 1;
+    if (gain > 0.006 || gain < -0.004) return { action: "sell", instrId: id, qty: pos.qty };
+    // Liquida anche se il prezzo è tornato sopra l'apertura (inventario gestito)
+    const open = prices[id]?.open;
+    if (open && cp > open * 1.001) return { action: "sell", instrId: id, qty: pos.qty };
+  }
+
+  // 2. Fornisci liquidità: compra su dip, max 2 posizioni aperte
+  if (openPositions >= 2) return null;
+  const pVal = calcPortfolioValue(state, prices);
+  const total = state.cash + pVal;
+  if (state.cash < total * 0.30) return null;
+
+  const candidates = STOCKS
+    .filter(s => (s.liquidityTier || 2) === 1) // solo FTSE MIB
+    .filter(s => {
+      const snap = prices[s.id];
+      if (!snap) return false;
+      return snap.current < snap.open * 0.9990 && !state.portfolio[s.id]; // dip > 0.1%
+    })
+    .sort((a, b) => (prices[a.id]?.current / prices[a.id]?.open) - (prices[b.id]?.current / prices[b.id]?.open));
+
+  if (!candidates.length) return null;
+  const s = candidates[0];
+  const price = prices[s.id]?.current;
+  if (!price) return null;
+  const qty = getQty(total, 0.05, price, 1.0); // piccola size
+  if (qty > 0 && qty * price <= state.cash) return { action: "buy", instrId: s.id, qty };
+  return null;
+}
+
+// HFT: micro-momentum su finestra 3 barre, ciclo vita brevissimo
+function decideHFT(state, prices, priceHistory) {
+  // 1. Uscita rapida: take-profit 0.8%, stop-loss 0.4%
+  for (const [id, pos] of Object.entries(state.portfolio)) {
+    const cp = prices[id]?.current;
+    if (!cp) continue;
+    const gain = cp / pos.avgPrice - 1;
+    if (gain > 0.008 || gain < -0.004) return { action: "sell", instrId: id, qty: pos.qty };
+  }
+
+  if (Object.keys(state.portfolio).length >= 1) return null; // max 1 posizione HFT
+  const pVal = calcPortfolioValue(state, prices);
+  const total = state.cash + pVal;
+  if (state.cash < total * 0.20) return null;
+
+  // 2. Segnale: uptrend su 3 barre consecutive con variazione > 0.2% totale
+  const candidates = STOCKS
+    .filter(s => (s.liquidityTier || 2) === 1)
+    .filter(s => {
+      const hist = priceHistory[s.id] || [];
+      if (hist.length < 3) return false;
+      const [h2, h1, h0] = hist.slice(-3).map(h => h.v);
+      return h0 > h1 && h1 > h2 && (h0 / h2 - 1) > 0.002;
+    })
+    .filter(s => !state.portfolio[s.id]);
+
+  if (!candidates.length) return null;
+  const s = candidates[Math.floor(Math.random() * Math.min(2, candidates.length))];
+  const price = prices[s.id]?.current;
+  if (!price) return null;
+  const qty = getQty(total, 0.10, price, 1.0);
+  if (qty > 0 && qty * price <= state.cash) return { action: "buy", instrId: s.id, qty };
+  return null;
+}
+
 // ── Hook ──────────────────────────────────────────────────────────────────────
 
 export function useNPCTraders() {
@@ -326,6 +403,8 @@ export function useNPCTraders() {
   const statesRef = useRef(initStates());
   const [npcTrades, setNpcTrades] = useState([]);
   const npcPressureRef = useRef(0);
+  // Per-instrument net EUR flow this tick (positive = buy, negative = sell)
+  const npcFlowRef = useRef({});
 
   // simSeconds: how many sim-seconds elapsed in this tick
   // simTotal:   total sim-seconds elapsed since game start (tRef.current)
@@ -336,6 +415,13 @@ export function useNPCTraders() {
     const states = { ...statesRef.current };
     let netPressure = 0;
     const newTrades = [];
+    const instrFlow = {}; // instrId → net EUR flow this tick
+
+    // Decay existing per-instrument flow (30% decay)
+    Object.keys(npcFlowRef.current).forEach(id => {
+      npcFlowRef.current[id] *= 0.7;
+      if (Math.abs(npcFlowRef.current[id]) < 50) delete npcFlowRef.current[id];
+    });
 
     // Confidence reverts toward 1.0 proportionally to elapsed sim-time
     const confRevert = CONF_REVERT_RATE * simSeconds;
@@ -369,8 +455,10 @@ export function useNPCTraders() {
         case "panic":       decision = decidePanic(stateWithConf, prices, activeEvents); break;
         case "quant":       decision = decideQuant(stateWithConf, prices, priceHistory); break;
         case "novice":      decision = decideNovice(stateWithConf, prices); break;
-        case "speculator":  decision = decideSpeculator(stateWithConf, prices, activeEvents); break;
-        case "dividend":    decision = decideDividend(stateWithConf, prices); break;
+        case "speculator":    decision = decideSpeculator(stateWithConf, prices, activeEvents); break;
+        case "dividend":      decision = decideDividend(stateWithConf, prices); break;
+        case "market_maker":  decision = decideMarketMaker(stateWithConf, prices); break;
+        case "hft":           decision = decideHFT(stateWithConf, prices, priceHistory); break;
       }
 
       if (!decision) return;
@@ -400,6 +488,7 @@ export function useNPCTraders() {
           s.portfolio[instrId] = { qty, avgPrice: price };
         }
         netPressure += qty * price;
+        instrFlow[instrId] = (instrFlow[instrId] || 0) + qty * price;
       } else {
         const pos = s.portfolio[instrId];
         if (!pos || pos.qty < qty) return;
@@ -415,6 +504,7 @@ export function useNPCTraders() {
           s.portfolio[instrId] = { ...pos, qty: rem };
         }
         netPressure -= qty * price;
+        instrFlow[instrId] = (instrFlow[instrId] || 0) - qty * price;
 
         // 7. Update confidence based on outcome; go dormant on significant losses
         if (gain > 0) {
@@ -441,6 +531,11 @@ export function useNPCTraders() {
 
     npcPressureRef.current = Math.max(-1, Math.min(1, netPressure / 6000));
 
+    // Accumulate per-instrument flow (additive on top of decayed values)
+    Object.entries(instrFlow).forEach(([id, flow]) => {
+      npcFlowRef.current[id] = (npcFlowRef.current[id] || 0) + flow;
+    });
+
     statesRef.current = states;
     setNpcStates({ ...states });
     if (newTrades.length > 0) {
@@ -454,7 +549,8 @@ export function useNPCTraders() {
     setNpcStates(init);
     setNpcTrades([]);
     npcPressureRef.current = 0;
+    npcFlowRef.current = {};
   };
 
-  return { npcStates, npcTrades, tickNPCs, npcPressureRef, resetNPCs };
+  return { npcStates, npcTrades, tickNPCs, npcPressureRef, npcFlowRef, resetNPCs };
 }

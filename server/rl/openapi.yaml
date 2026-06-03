@@ -1,0 +1,322 @@
+openapi: 3.1.0
+info:
+  title: BorsaItaliana Simulator — RL API
+  version: 1.0.0
+  description: |
+    Gym-style REST API for training Reinforcement Learning agents on the
+    Borsa Italiana Simulator.  One session at a time (singleton environment).
+
+    **Typical agent loop**
+    ```
+    POST /api/rl/reset           → initial state
+    loop:
+      GET  /api/rl/state         → observe
+      POST /api/rl/step  {action}→ step → (state, reward, done)
+      if done: POST /api/rl/reset
+    GET  /api/rl/replay/sample   → mini-batch for training
+    POST /api/rl/checkpoints/:n  → save weights
+    ```
+
+servers:
+  - url: http://localhost:3001
+    description: Local dev server
+
+tags:
+  - name: session
+    description: Episode lifecycle
+  - name: replay
+    description: Experience replay buffer (A4)
+  - name: checkpoints
+    description: Model checkpoint rotation (A5)
+
+paths:
+
+  # ── Session ────────────────────────────────────────────────────────────────
+
+  /api/rl/reset:
+    post:
+      tags: [session]
+      summary: Reset / initialise RL episode
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                initialCash:  { type: number, default: 10000, description: Starting cash in EUR }
+                maxTicks:     { type: integer, default: 2600, description: Max steps per episode (~5 trading days) }
+                stepSeconds:  { type: integer, default: 60,   description: Simulation seconds per step }
+      responses:
+        '200':
+          description: Episode initialised
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:    { type: boolean }
+                  state: { $ref: '#/components/schemas/State' }
+
+  /api/rl/state:
+    get:
+      tags: [session]
+      summary: Get current environment state (A1)
+      responses:
+        '200':
+          description: Current state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/State' }
+        '404':
+          description: No active session
+
+  /api/rl/step:
+    post:
+      tags: [session]
+      summary: Execute action and advance simulation (A2 + A3)
+      description: |
+        Executes the action, steps the clock by `stepSeconds`, recalculates prices,
+        and returns the transition.  The experience `(s, a, r, s2, done)` is
+        automatically pushed to the replay buffer.
+
+        **Reward** = Δ(totalValue − commission) / initialCash  (normalised)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Action' }
+      responses:
+        '200':
+          description: Step result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StepResult' }
+        '400':
+          description: No active session
+
+  # ── Replay buffer ──────────────────────────────────────────────────────────
+
+  /api/rl/replay:
+    get:
+      tags: [replay]
+      summary: Replay buffer info
+      responses:
+        '200':
+          description: Buffer statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count:         { type: integer }
+                  capacity:      { type: integer }
+                  fileSizeBytes: { type: integer }
+                  fileSizeMB:    { type: number }
+    delete:
+      tags: [replay]
+      summary: Clear the replay buffer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+
+  /api/rl/replay/experiences:
+    post:
+      tags: [replay]
+      summary: Manually push one or more experiences
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/Experience'
+                - type: array
+                  items: { $ref: '#/components/schemas/Experience' }
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:     { type: boolean }
+                  pushed: { type: integer }
+
+  /api/rl/replay/sample:
+    get:
+      tags: [replay]
+      summary: Sample a random mini-batch
+      parameters:
+        - name: n
+          in: query
+          schema: { type: integer, default: 32, minimum: 1, maximum: 1024 }
+          description: Batch size
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  batch: { type: array, items: { $ref: '#/components/schemas/Experience' } }
+                  size:  { type: integer }
+        '404':
+          description: Buffer empty
+
+  # ── Checkpoints ────────────────────────────────────────────────────────────
+
+  /api/rl/checkpoints:
+    get:
+      tags: [checkpoints]
+      summary: List checkpoints
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  checkpoints:
+                    type: array
+                    items: { $ref: '#/components/schemas/CheckpointMeta' }
+                  info:
+                    type: object
+                    properties:
+                      count:      { type: integer }
+                      maxCount:   { type: integer }
+                      totalBytes: { type: integer }
+                      totalMB:    { type: number }
+                      limitGB:    { type: integer }
+
+  /api/rl/checkpoints/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, pattern: '^[\w\-\.]+$' }
+    post:
+      tags: [checkpoints]
+      summary: Save a checkpoint (A5)
+      description: |
+        Stores any JSON body as `{name}.json`.  After saving, oldest checkpoints
+        are pruned to stay within `maxCount` (default 5) and 10 GB total.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {}
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckpointMeta' }
+        '400':
+          description: Invalid checkpoint name
+    get:
+      tags: [checkpoints]
+      summary: Load a checkpoint
+      responses:
+        '200':
+          description: Checkpoint data (whatever was POSTed)
+        '404':
+          description: Not found
+    delete:
+      tags: [checkpoints]
+      summary: Delete a checkpoint
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '404':
+          description: Not found
+
+# ── Schemas ────────────────────────────────────────────────────────────────────
+
+components:
+  schemas:
+
+    Action:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [buy, sell, hold]
+        instrId:
+          type: string
+          description: Instrument ID (e.g. "ENEL.MI").  Required for buy/sell.
+        qty:
+          type: number
+          description: Quantity in shares/lots.  Required for buy/sell.
+      example:
+        type: buy
+        instrId: ENEL.MI
+        qty: 100
+
+    PriceSnap:
+      type: object
+      properties:
+        current:   { type: number }
+        bid:       { type: number }
+        ask:       { type: number }
+        pctChange: { type: number }
+
+    PortfolioPosition:
+      type: object
+      properties:
+        qty:      { type: number }
+        avgPrice: { type: number }
+
+    State:
+      type: object
+      properties:
+        tick:           { type: integer, description: Steps elapsed since reset }
+        simTime:        { type: string, format: date-time }
+        marketStatus:   { type: string, enum: [APERTO, PRE-APERTURA, PRE-CHIUSURA, CHIUSO] }
+        sentiment:      { type: number, minimum: -3, maximum: 3 }
+        cash:           { type: number }
+        portfolio:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/PortfolioPosition' }
+        portfolioValue: { type: number }
+        totalValue:     { type: number }
+        prices:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/PriceSnap' }
+        done:           { type: boolean }
+
+    StepResult:
+      type: object
+      properties:
+        state:  { $ref: '#/components/schemas/State' }
+        reward: { type: number, description: Normalised reward (Δtotal / initialCash) }
+        done:   { type: boolean }
+        info:
+          type: object
+          description: Trade execution details or skip reason
+
+    Experience:
+      type: object
+      properties:
+        s:    { $ref: '#/components/schemas/State' }
+        a:    { $ref: '#/components/schemas/Action' }
+        r:    { type: number }
+        s2:   { $ref: '#/components/schemas/State' }
+        done: { type: boolean }
+
+    CheckpointMeta:
+      type: object
+      properties:
+        name:      { type: string }
+        savedAt:   { type: string, format: date-time }
+        sizeBytes: { type: integer }
