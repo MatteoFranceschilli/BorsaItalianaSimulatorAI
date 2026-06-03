@@ -1,1 +1,1 @@
-# BorsaItalianaSimulator
+# BorsaItalianaSimulatorAI

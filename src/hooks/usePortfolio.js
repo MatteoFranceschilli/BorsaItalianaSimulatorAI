@@ -1,6 +1,7 @@
 import { useState, useCallback } from "react";
 import { fmt } from "../utils/formatters.js";
 import { calcCommission, calcTax } from "../utils/tax.js";
+import { ALL_INSTRUMENTS } from "../data/instruments.js";
 
 export function usePortfolio(addAlert) {
   const [cash, setCash] = useState(1000);
@@ -8,7 +9,8 @@ export function usePortfolio(addAlert) {
   const [trades, setTrades] = useState([]);
 
   const executeTrade = useCallback((instrId, side, qty, price, type) => {
-    const commission = calcCommission(price * qty);
+    const instr = ALL_INSTRUMENTS.find(i => i.id === instrId) ?? null;
+    const commission = calcCommission(price * qty, instr, qty);
     if (side === "buy") {
       const total = price * qty + commission;
       setCash(c => {
